@@ -2,9 +2,13 @@ package com.shanebeestudios.skbee.api.listener;
 
 import com.shanebeestudios.skbee.SkBee;
 import com.shanebeestudios.skbee.config.Config;
-import de.tr7zw.changeme.nbtapi.NBTChunk;
+import de.tr7zw.changeme.nbtapi.NBT;
 import de.tr7zw.changeme.nbtapi.NBTCompound;
+import de.tr7zw.changeme.nbtapi.NBTContainer;
+import de.tr7zw.changeme.nbtapi.iface.ReadWriteNBT;
+import de.tr7zw.changeme.nbtapi.iface.ReadableNBT;
 import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
@@ -20,7 +24,23 @@ import org.bukkit.event.entity.EntityChangeBlockEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.plugin.PluginManager;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
 public class NBTListener {
+
+    private static final String BLOCKS_KEY = "blocks";
+
+    private static final class ReadOnlySnapshot extends NBTContainer {
+        private ReadOnlySnapshot(Object compound) {
+            super(compound);
+            setReadOnly(true);
+        }
+    }
 
     public NBTListener(SkBee plugin) {
         Config config = plugin.getPluginConfig();
@@ -69,7 +89,7 @@ public class NBTListener {
                 @EventHandler(priority = EventPriority.MONITOR)
                 private void onExplode(BlockExplodeEvent event) {
                     if (event.isCancelled()) return;
-                    event.blockList().forEach(NBTListener.this::breakBlock);
+                    breakBlocks(event.blockList());
                 }
             }, plugin);
         }
@@ -80,7 +100,7 @@ public class NBTListener {
                 @EventHandler(priority = EventPriority.MONITOR)
                 private void onEntityExplode(EntityExplodeEvent event) {
                     if (event.isCancelled()) return;
-                    event.blockList().forEach(NBTListener.this::breakBlock);
+                    breakBlocks(event.blockList());
                 }
             }, plugin);
         }
@@ -96,36 +116,71 @@ public class NBTListener {
 
                     if (event.isSticky()) return;
                     if (blockState instanceof TileState) return;
-                    event.getBlocks().forEach(NBTListener.this::breakBlock);
+                    breakBlocks(event.getBlocks());
                 }
             }, plugin);
         }
     }
 
     private void breakBlock(Block block) {
-        // Minecraft will remove the NBT
-        if (block.getState() instanceof TileState) return;
-
-        NBTCompound chunkContainer = new NBTChunk(block.getChunk()).getPersistentDataContainer();
-
-        if (chunkContainer.hasTag("blocks")) {
-            NBTCompound blocksContainer = chunkContainer.getOrCreateCompound("blocks");
-            removeNBT(blocksContainer, block);
-
-            // Process joined blocks (ie: doors)
-            if (block.getBlockData() instanceof Bisected bisected) {
-                BlockFace face = bisected.getHalf() == Bisected.Half.BOTTOM ? BlockFace.UP : BlockFace.DOWN;
-                removeNBT(blocksContainer, block.getRelative(face));
-            }
-            if (blocksContainer.getKeys().isEmpty()) chunkContainer.removeKey("blocks");
-        }
+        breakBlocks(Collections.singletonList(block));
     }
 
-    private void removeNBT(NBTCompound blocksContainer, Block block) {
-        String blockKey = String.format("%s_%s_%s", block.getX(), block.getY(), block.getZ());
-        if (blocksContainer.hasTag(blockKey)) {
-            blocksContainer.removeKey(blockKey);
+    // Removes stored NBT for a batch of blocks (a piston push, an explosion, or a single break).
+    //
+    // Group blocks by chunk and inspect one shallow root snapshot per chunk before writing.
+    // Read-only PDC lookups still rebuild the root map when resolving nested compounds.
+    // The write pass only runs for matching keys or an empty blocks compound.
+    private void breakBlocks(List<Block> blocks) {
+        Map<Chunk, List<Block>> blocksByChunk = new HashMap<>();
+        for (Block block : blocks) {
+            // Minecraft will remove the NBT
+            if (block.getState() instanceof TileState) continue;
+            blocksByChunk.computeIfAbsent(block.getChunk(), chunk -> new ArrayList<>()).add(block);
         }
+        blocksByChunk.forEach(this::breakChunkBlocks);
+    }
+
+    private void breakChunkBlocks(Chunk chunk, List<Block> blocks) {
+        List<String> keysToRemove = NBT.readAndGetChunkPDC(chunk, nbt -> {
+            // NBT API 2.16.0 exposes the PDC root through NBTCompound.getCompound().
+            // Keep this snapshot local and only read it: nested tags share the live PDC data.
+            ReadableNBT snapshot = new ReadOnlySnapshot(((NBTCompound) nbt).getCompound());
+            if (!snapshot.hasTag(BLOCKS_KEY)) return null;
+            ReadableNBT blocksContainer = snapshot.getCompound(BLOCKS_KEY);
+            if (blocksContainer == null) return null;
+
+            Set<String> storedKeys = blocksContainer.getKeys();
+            // Nothing stored, but the empty container is still there. Fall through to the write
+            // pass so it gets cleaned up, as it would have been before.
+            if (storedKeys.isEmpty()) return Collections.emptyList();
+
+            List<String> found = new ArrayList<>();
+            for (Block block : blocks) {
+                collectKey(storedKeys, found, block);
+
+                // Process joined blocks (ie: doors)
+                if (block.getBlockData() instanceof Bisected bisected) {
+                    BlockFace face = bisected.getHalf() == Bisected.Half.BOTTOM ? BlockFace.UP : BlockFace.DOWN;
+                    collectKey(storedKeys, found, block.getRelative(face));
+                }
+            }
+            return found.isEmpty() ? null : found;
+        });
+
+        if (keysToRemove == null) return;
+
+        NBT.modifyChunkPDC(chunk, nbt -> {
+            if (!nbt.hasTag(BLOCKS_KEY)) return;
+            ReadWriteNBT blocksContainer = nbt.getOrCreateCompound(BLOCKS_KEY);
+            keysToRemove.forEach(blocksContainer::removeKey);
+            if (blocksContainer.getKeys().isEmpty()) nbt.removeKey(BLOCKS_KEY);
+        });
+    }
+
+    private void collectKey(Set<String> storedKeys, List<String> found, Block block) {
+        String blockKey = String.format("%s_%s_%s", block.getX(), block.getY(), block.getZ());
+        if (storedKeys.contains(blockKey)) found.add(blockKey);
     }
 
 }
