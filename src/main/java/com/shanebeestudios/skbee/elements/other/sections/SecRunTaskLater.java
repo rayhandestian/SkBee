@@ -73,7 +73,9 @@ public class SecRunTaskLater extends LoopSection {
     }
 
     private static Task<?> LAST_CREATED_TASK = null;
-    private static final Map<Long, Map<Event, Task<?>>> THREADED_TASK_MAP = new HashMap<>();
+    // Per thread, and dropped with its thread: async pool threads are replaced over time,
+    // and a map keyed by thread id kept the last event, task and local variables of every dead thread.
+    private static final ThreadLocal<Map<Event, Task<?>>> THREADED_TASK_MAP = new ThreadLocal<>();
     private boolean async;
     private Expression<Timespan> timespan;
     private Expression<?> taskObject;
@@ -123,7 +125,7 @@ public class SecRunTaskLater extends LoopSection {
             // Store task fo task ID expression
             Map<Event, Task<?>> eventTaskMap = new HashMap<>();
             eventTaskMap.put(event, taskRef.get());
-            THREADED_TASK_MAP.put(Thread.currentThread().threadId(), eventTaskMap);
+            THREADED_TASK_MAP.set(eventTaskMap);
 
             // Set local variables and walk trigger
             Variables.setLocalVariables(event, previousLocalVars.get());
@@ -164,7 +166,7 @@ public class SecRunTaskLater extends LoopSection {
     }
 
     public static int getCurrentTaskId(Event event) {
-        Map<Event, Task<?>> eventTaskMap = THREADED_TASK_MAP.get(Thread.currentThread().threadId());
+        Map<Event, Task<?>> eventTaskMap = THREADED_TASK_MAP.get();
         Task<?> task = eventTaskMap.get(event);
 
         if (task == null || task.isCancelled()) return -1;
@@ -191,7 +193,7 @@ public class SecRunTaskLater extends LoopSection {
 
     @Override
     public void exit(Event event) {
-        Map<Event, Task<?>> eventTaskMap = THREADED_TASK_MAP.get(Thread.currentThread().threadId());
+        Map<Event, Task<?>> eventTaskMap = THREADED_TASK_MAP.get();
         Task<?> task = eventTaskMap.get(event);
 
         if (task == null || task.isCancelled()) return;
